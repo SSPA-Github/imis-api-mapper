@@ -11,9 +11,180 @@ export const formatDuration = (value) => {
 	return `${(value / 1000).toFixed(2)} s`;
 };
 
+export const WEEKDAY_OPTIONS = [
+	{ value: 0, short: "Sun", label: "Sunday" },
+	{ value: 1, short: "Mon", label: "Monday" },
+	{ value: 2, short: "Tue", label: "Tuesday" },
+	{ value: 3, short: "Wed", label: "Wednesday" },
+	{ value: 4, short: "Thu", label: "Thursday" },
+	{ value: 5, short: "Fri", label: "Friday" },
+	{ value: 6, short: "Sat", label: "Saturday" },
+];
+
+export const INTERVAL_UNITS = [
+	{ value: "seconds", label: "Seconds", multiplier: 1 },
+	{ value: "minutes", label: "Minutes", multiplier: 60 },
+	{ value: "hours", label: "Hours", multiplier: 3600 },
+];
+
+const pad2 = (value) => String(value).padStart(2, "0");
+
+export const formatTime12h = (hour, minute) => {
+	const h = Number(hour);
+	const m = Number(minute);
+	if (Number.isNaN(h) || Number.isNaN(m)) return "";
+	const suffix = h >= 12 ? "PM" : "AM";
+	const displayHour = h % 12 === 0 ? 12 : h % 12;
+	return `${pad2(displayHour)}:${pad2(m)} ${suffix}`;
+};
+
+const parseTimeParts = (timeStr = "00:00") => {
+	const [rawH, rawM] = String(timeStr || "00:00").split(":");
+	const hour = Math.min(23, Math.max(0, Number.parseInt(rawH, 10) || 0));
+	const minute = Math.min(59, Math.max(0, Number.parseInt(rawM, 10) || 0));
+	return { hour, minute };
+};
+
+const parseWeekdayTokens = (expr) => {
+	const days = new Set();
+	for (const part of String(expr || "").split(",")) {
+		const token = part.trim();
+		if (!token) return null;
+		const rangeMatch = token.match(/^([0-7])-([0-7])$/);
+		if (rangeMatch) {
+			const start = Number(rangeMatch[1]);
+			const end = Number(rangeMatch[2]);
+			if (start > end) return null;
+			for (let d = start; d <= end; d += 1) days.add(d === 7 ? 0 : d);
+		} else if (/^[0-7]$/.test(token)) {
+			const d = Number(token);
+			days.add(d === 7 ? 0 : d);
+		} else {
+			return null;
+		}
+	}
+	return days.size ? [...days].sort((a, b) => a - b) : null;
+};
+
+const formatWeekdaySummary = (days) => {
+	const key = days.join(",");
+	if (key === "0,6") return "Weekends";
+	if (key === "1,2,3,4,5") return "Weekdays";
+	if (key === "0,1,2,3,4,5,6") return "Daily";
+	return `Every ${days.map((d) => WEEKDAY_OPTIONS[d]?.short || d).join(", ")}`;
+};
+
+export const buildCronFromSchedule = (form) => {
+	const type = form?.scheduleType || "interval";
+	if (type === "hourly") {
+		const minute = Math.min(59, Math.max(0, Number.parseInt(form.scheduleMinute, 10) || 0));
+		return `${minute} * * * *`;
+	}
+	if (type === "daily") {
+		const { hour, minute } = parseTimeParts(form.scheduleTime);
+		return `${minute} ${hour} * * *`;
+	}
+	if (type === "weekly") {
+		const { hour, minute } = parseTimeParts(form.scheduleTime);
+		const days = [...new Set((form.scheduleWeekdays || []).map(Number))].filter((d) => d >= 0 && d <= 6).sort((a, b) => a - b);
+		const dow = days.length === 0 ? "*" : days.join(",") === "1,2,3,4,5" ? "1-5" : days.join(",");
+		return `${minute} ${hour} * * ${dow}`;
+	}
+	if (type === "monthly") {
+		const { hour, minute } = parseTimeParts(form.scheduleTime);
+		const day = Math.min(31, Math.max(1, Number.parseInt(form.scheduleMonthDay, 10) || 1));
+		return `${minute} ${hour} ${day} * *`;
+	}
+	return String(form?.cron || "").trim();
+};
+
+export const buildIntervalSeconds = (value, unit = "seconds") => {
+	const num = Number.parseInt(value, 10);
+	if (!Number.isFinite(num) || num <= 0) return NaN;
+	const mult = INTERVAL_UNITS.find((item) => item.value === unit)?.multiplier || 1;
+	return num * mult;
+};
+
+export const describeCron = (cron) => {
+	const text = String(cron || "").trim();
+	if (!text) return null;
+	const parts = text.split(/\s+/);
+	if (parts.length !== 5) return null;
+	const [min, hour, dom, mon, dow] = parts;
+
+	if (/^\d{1,2}$/.test(min) && hour === "*" && dom === "*" && mon === "*" && dow === "*") {
+		const m = Number(min);
+		if (m >= 0 && m <= 59) return `Hourly at :${pad2(m)}`;
+	}
+	if (/^\d{1,2}$/.test(min) && /^\d{1,2}$/.test(hour) && mon === "*") {
+		const m = Number(min);
+		const h = Number(hour);
+		if (m < 0 || m > 59 || h < 0 || h > 23) return null;
+		const timeLabel = formatTime12h(h, m);
+		if (dom === "*" && dow === "*") return `Daily at ${timeLabel}`;
+		if (dom === "*" && dow !== "*") {
+			const days = parseWeekdayTokens(dow);
+			if (days) return `${formatWeekdaySummary(days)} at ${timeLabel}`;
+		}
+		if (/^\d{1,2}$/.test(dom) && dow === "*") {
+			const d = Number(dom);
+			if (d >= 1 && d <= 31) return `Monthly (day ${d}) at ${timeLabel}`;
+		}
+	}
+	return null;
+};
+
+export const parseScheduleToFormFields = (job) => {
+	const defaults = {
+		scheduleType: "interval",
+		intervalValue: "60",
+		intervalUnit: "seconds",
+		scheduleTime: "00:00",
+		scheduleWeekdays: [0, 6],
+		scheduleMonthDay: "1",
+		scheduleMinute: "0",
+		cron: job?.cron || "*/5 * * * *",
+	};
+	if (!job) return defaults;
+	if (!job.cron && job.interval_seconds) {
+		const secs = Number(job.interval_seconds);
+		if (secs >= 3600 && secs % 3600 === 0) {
+			return { ...defaults, scheduleType: "interval", intervalValue: String(secs / 3600), intervalUnit: "hours" };
+		}
+		if (secs >= 60 && secs % 60 === 0) {
+			return { ...defaults, scheduleType: "interval", intervalValue: String(secs / 60), intervalUnit: "minutes" };
+		}
+		return { ...defaults, scheduleType: "interval", intervalValue: String(secs), intervalUnit: "seconds" };
+	}
+	const text = String(job.cron || "").trim();
+	const parts = text.split(/\s+/);
+	if (parts.length === 5) {
+		const [min, hour, dom, mon, dow] = parts;
+		if (/^\d{1,2}$/.test(min) && hour === "*" && dom === "*" && mon === "*" && dow === "*") {
+			return { ...defaults, scheduleType: "hourly", scheduleMinute: String(Number(min)), cron: text };
+		}
+		if (/^\d{1,2}$/.test(min) && /^\d{1,2}$/.test(hour) && mon === "*") {
+			const time = `${pad2(Number(hour))}:${pad2(Number(min))}`;
+			if (dom === "*" && dow === "*") {
+				return { ...defaults, scheduleType: "daily", scheduleTime: time, cron: text };
+			}
+			if (dom === "*" && dow !== "*") {
+				const days = parseWeekdayTokens(dow);
+				if (days) {
+					return { ...defaults, scheduleType: "weekly", scheduleTime: time, scheduleWeekdays: days, cron: text };
+				}
+			}
+			if (/^\d{1,2}$/.test(dom) && dow === "*") {
+				return { ...defaults, scheduleType: "monthly", scheduleTime: time, scheduleMonthDay: String(Number(dom)), cron: text };
+			}
+		}
+	}
+	return { ...defaults, scheduleType: "cron", cron: text || "*/5 * * * *" };
+};
+
 export const scheduleLabel = (job) => {
 	if (!job) return "—";
-	if (job.cron) return `Cron · ${job.cron}`;
+	if (job.cron) return describeCron(job.cron) || `Cron · ${job.cron}`;
 	if (job.interval_seconds) return `Every ${formatDuration(job.interval_seconds * 1000)}`;
 	return "—";
 };
@@ -239,7 +410,12 @@ export const initialJobForm = {
 	url: "",
 	method: "GET",
 	scheduleType: "interval",
-	intervalSeconds: "60",
+	intervalValue: "60",
+	intervalUnit: "seconds",
+	scheduleTime: "00:00",
+	scheduleWeekdays: [0, 6],
+	scheduleMonthDay: "1",
+	scheduleMinute: "0",
 	cron: "*/5 * * * *",
 	headers: [],
 	body: "",

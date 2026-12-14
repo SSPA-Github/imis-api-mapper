@@ -53,8 +53,13 @@ import MethodChip from "../components/common/MethodChip";
 import endpointService from "../services/endpointService";
 import scheduledJobService from "../services/scheduledJobService";
 import {
+	INTERVAL_UNITS,
 	METHODS,
+	WEEKDAY_OPTIONS,
 	buildBodySkeleton,
+	buildCronFromSchedule,
+	buildIntervalSeconds,
+	describeCron,
 	extractHumanMessage,
 	formatBody,
 	formatBytes,
@@ -77,6 +82,7 @@ import {
 	parameterInternalName,
 	parametersToRows,
 	parseMappingRun,
+	parseScheduleToFormFields,
 	rowsToHeaders,
 	scheduleLabel,
 	supportsBody,
@@ -256,7 +262,11 @@ export default function CronJobsPage() {
 		setSaving(true);
 		const payload = { url: form.url.trim(), method: form.method, name: form.name.trim() || null };
 		if (form.job_id.trim()) payload.job_id = form.job_id.trim();
-		payload[form.scheduleType === "interval" ? "interval_seconds" : "cron"] = form.scheduleType === "interval" ? Number.parseInt(form.intervalSeconds, 10) : form.cron.trim();
+		if (form.scheduleType === "interval") {
+			payload.interval_seconds = buildIntervalSeconds(form.intervalValue, form.intervalUnit);
+		} else {
+			payload.cron = buildCronFromSchedule(form);
+		}
 		const headers = rowsToHeaders(form.headers);
 		if (Object.keys(headers).length) payload.headers = headers;
 		if (form.body.trim()) payload.body = form.body;
@@ -282,9 +292,7 @@ export default function CronJobsPage() {
 			name: job.name || "",
 			url: job.url || "",
 			method: job.method || "GET",
-			scheduleType: job.cron ? "cron" : "interval",
-			intervalSeconds: job.interval_seconds ? String(job.interval_seconds) : "60",
-			cron: job.cron || "*/5 * * * *",
+			...parseScheduleToFormFields(job),
 			headers: headersToRows(job.headers),
 			body: job.body || "",
 		});
@@ -319,9 +327,11 @@ export default function CronJobsPage() {
 		};
 		// Only the schedule kind that is set is sent: the backend replaces
 		// the stored one with it.
-		payload[editForm.scheduleType === "interval" ? "interval_seconds" : "cron"] = editForm.scheduleType === "interval"
-			? Number.parseInt(editForm.intervalSeconds, 10)
-			: editForm.cron.trim();
+		if (editForm.scheduleType === "interval") {
+			payload.interval_seconds = buildIntervalSeconds(editForm.intervalValue, editForm.intervalUnit);
+		} else {
+			payload.cron = buildCronFromSchedule(editForm);
+		}
 		const headers = rowsToHeaders(editForm.headers);
 		payload.headers = Object.keys(headers).length ? headers : null;
 		payload.body = editForm.body.trim() ? editForm.body : null;
@@ -423,10 +433,7 @@ function CreateForm({
 			<TextField select label="Method" value={form.method} onChange={(event) => onChange("method", event.target.value)} fullWidth size="small" disabled={fromMapping}>{METHODS.map((method) => <MenuItem key={method} value={method}>{method}</MenuItem>)}</TextField>
 			<TextField label="Job ID (optional)" value={form.job_id} onChange={(event) => onChange("job_id", event.target.value)} fullWidth size="small" />
 		</Box>
-		<Box sx={{ display: "grid", gridTemplateColumns: { xs: "1fr", sm: "180px 1fr" }, gap: 1.5, mt: 1.5 }}>
-			<TextField select label="Schedule type" value={form.scheduleType} onChange={(event) => onChange("scheduleType", event.target.value)} fullWidth size="small"><MenuItem value="interval">Every interval</MenuItem><MenuItem value="cron">Cron expression</MenuItem></TextField>
-			{form.scheduleType === "interval" ? <TextField label="Interval in seconds" type="number" inputProps={{ min: 1, step: 1 }} value={form.intervalSeconds} onChange={(event) => onChange("intervalSeconds", event.target.value)} required fullWidth size="small" /> : <TextField label="Cron expression" placeholder="*/5 * * * *" helperText="minute hour day month weekday" value={form.cron} onChange={(event) => onChange("cron", event.target.value)} required fullWidth size="small" />}
-		</Box>
+		<SchedulePicker form={form} onChange={onChange} />
 		<HeaderEditor rows={form.headers} onChange={onHeaderChange} onAdd={onHeaderAdd} onRemove={onHeaderRemove} />
 		{bodyAllowed ? <Box sx={{ mt: 1.5 }}>
 			<Stack direction="row" spacing={1} alignItems="center" sx={{ mb: 0.75 }}><Typography variant="subtitle2">Request body</Typography><Typography variant="caption" color="text.secondary">{fromMapping ? "Values for the internal fields, seeded from the mapping. They are renamed to the external field names on the way out." : "Content-Type is inferred from the body unless you set the header yourself."}</Typography></Stack>
@@ -523,6 +530,72 @@ function MappingSummary({ mapping, parameters }) {
 	</Box>;
 }
 
+function SchedulePicker({ form, onChange }) {
+	const type = form.scheduleType || "interval";
+	const generatedCron = type === "interval" ? null : buildCronFromSchedule(form);
+	const summary = generatedCron ? describeCron(generatedCron) : null;
+	const selectedDays = form.scheduleWeekdays || [];
+
+	const toggleWeekday = (day) => {
+		const exists = selectedDays.includes(day);
+		if (exists && selectedDays.length <= 1) return;
+		const next = exists
+			? selectedDays.filter((item) => item !== day)
+			: [...selectedDays, day].sort((a, b) => a - b);
+		onChange("scheduleWeekdays", next);
+	};
+
+	return <Box sx={{ mt: 1.5 }}>
+		<Box sx={{ display: "grid", gridTemplateColumns: { xs: "1fr", sm: "200px 1fr" }, gap: 1.5, alignItems: "start" }}>
+			<TextField select label="Schedule type" value={type} onChange={(event) => onChange("scheduleType", event.target.value)} fullWidth size="small">
+				<MenuItem value="interval">Every interval</MenuItem>
+				<MenuItem value="hourly">Hourly</MenuItem>
+				<MenuItem value="daily">Daily</MenuItem>
+				<MenuItem value="weekly">Weekly / Days</MenuItem>
+				<MenuItem value="monthly">Monthly</MenuItem>
+				<MenuItem value="cron">Custom cron</MenuItem>
+			</TextField>
+			{type === "interval" ? <Box sx={{ display: "grid", gridTemplateColumns: "1fr 140px", gap: 1 }}>
+				<TextField label="Run every" type="number" inputProps={{ min: 1, step: 1 }} value={form.intervalValue} onChange={(event) => onChange("intervalValue", event.target.value)} required fullWidth size="small" />
+				<TextField select label="Unit" value={form.intervalUnit} onChange={(event) => onChange("intervalUnit", event.target.value)} fullWidth size="small">
+					{INTERVAL_UNITS.map((unit) => <MenuItem key={unit.value} value={unit.value}>{unit.label}</MenuItem>)}
+				</TextField>
+			</Box> : null}
+			{type === "hourly" ? <TextField label="At minute (0–59)" type="number" inputProps={{ min: 0, max: 59, step: 1 }} value={form.scheduleMinute} onChange={(event) => onChange("scheduleMinute", event.target.value)} required fullWidth size="small" helperText="0 = top of every hour" /> : null}
+			{type === "daily" ? <TextField label="Time of day" type="time" value={form.scheduleTime} onChange={(event) => onChange("scheduleTime", event.target.value)} required fullWidth size="small" InputLabelProps={{ shrink: true }} /> : null}
+			{type === "weekly" ? <Stack spacing={1}>
+				<Box sx={{ display: "flex", gap: 1, flexWrap: "wrap", alignItems: "center" }}>
+					<TextField label="Time of day" type="time" value={form.scheduleTime} onChange={(event) => onChange("scheduleTime", event.target.value)} required size="small" InputLabelProps={{ shrink: true }} sx={{ width: 150 }} />
+					<Button size="small" variant="outlined" onClick={() => onChange("scheduleWeekdays", [0, 6])}>Weekends</Button>
+					<Button size="small" variant="outlined" onClick={() => onChange("scheduleWeekdays", [1, 2, 3, 4, 5])}>Weekdays</Button>
+					<Button size="small" variant="outlined" onClick={() => onChange("scheduleWeekdays", [0])}>Sundays</Button>
+				</Box>
+				<Box sx={{ display: "flex", gap: 0.75, flexWrap: "wrap" }}>
+					{WEEKDAY_OPTIONS.map((day) => {
+						const active = selectedDays.includes(day.value);
+						return <Chip
+							key={day.value}
+							label={day.short}
+							size="small"
+							color={active ? "primary" : "default"}
+							variant={active ? "filled" : "outlined"}
+							onClick={() => toggleWeekday(day.value)}
+						/>;
+					})}
+				</Box>
+			</Stack> : null}
+			{type === "monthly" ? <Box sx={{ display: "grid", gridTemplateColumns: "140px 1fr", gap: 1 }}>
+				<TextField label="Day of month" type="number" inputProps={{ min: 1, max: 31, step: 1 }} value={form.scheduleMonthDay} onChange={(event) => onChange("scheduleMonthDay", event.target.value)} required fullWidth size="small" />
+				<TextField label="Time of day" type="time" value={form.scheduleTime} onChange={(event) => onChange("scheduleTime", event.target.value)} required fullWidth size="small" InputLabelProps={{ shrink: true }} />
+			</Box> : null}
+			{type === "cron" ? <TextField label="Cron expression" placeholder="*/5 * * * *" helperText="minute hour day month weekday" value={form.cron} onChange={(event) => onChange("cron", event.target.value)} required fullWidth size="small" /> : null}
+		</Box>
+		{generatedCron ? <Typography variant="caption" color="text.secondary" sx={{ display: "block", mt: 0.75 }}>
+			{summary ? `${summary} · ` : ""}<Box component="span" className="mono">{generatedCron}</Box> (scheduler timezone)
+		</Typography> : null}
+	</Box>;
+}
+
 function HeaderEditor({ rows, onChange, onAdd, onRemove }) {
 	return <Box sx={{ mt: 1.5 }}>
 		<Stack direction="row" spacing={1} alignItems="center" sx={{ mb: 0.75 }}>
@@ -575,10 +648,7 @@ function EditJobDialog({
 					<TextField label="Display name" value={form.name} onChange={(event) => onChange("name", event.target.value)} fullWidth size="small" />
 					<TextField select label="Method" value={form.method} onChange={(event) => onChange("method", event.target.value)} fullWidth size="small">{METHODS.map((method) => <MenuItem key={method} value={method}>{method}</MenuItem>)}</TextField>
 				</Box>
-				<Box sx={{ display: "grid", gridTemplateColumns: { xs: "1fr", sm: "180px 1fr" }, gap: 1.5, mt: 1.5 }}>
-					<TextField select label="Schedule type" value={form.scheduleType} onChange={(event) => onChange("scheduleType", event.target.value)} fullWidth size="small"><MenuItem value="interval">Every interval</MenuItem><MenuItem value="cron">Cron expression</MenuItem></TextField>
-					{form.scheduleType === "interval" ? <TextField label="Interval in seconds" type="number" inputProps={{ min: 1, step: 1 }} value={form.intervalSeconds} onChange={(event) => onChange("intervalSeconds", event.target.value)} required fullWidth size="small" /> : <TextField label="Cron expression" placeholder="*/5 * * * *" helperText="minute hour day month weekday" value={form.cron} onChange={(event) => onChange("cron", event.target.value)} required fullWidth size="small" />}
-				</Box>
+				<SchedulePicker form={form} onChange={onChange} />
 				<HeaderEditor rows={form.headers} onChange={onHeaderChange} onAdd={onHeaderAdd} onRemove={onHeaderRemove} />
 				{bodyAllowed ? <Box sx={{ mt: 1.5 }}>
 					<Stack direction="row" spacing={1} alignItems="center" sx={{ mb: 0.75 }}><Typography variant="subtitle2">Request body</Typography><Typography variant="caption" color="text.secondary">Clear the field to remove the stored body.</Typography></Stack>
@@ -597,7 +667,7 @@ function EditJobDialog({
 function JobTable({ jobs, loading, actionId, onAction }) {
 	return <Paper elevation={0} sx={{ mb: 2, borderRadius: 3, border: "1px solid", borderColor: "divider", overflow: "hidden" }}>
 		<Box sx={{ px: 2, py: 1.5, display: "flex", alignItems: "center", gap: 1.25, borderBottom: "1px solid", borderColor: "divider" }}><Schedule sx={{ color: "text.secondary", fontSize: 20 }} /><Typography variant="subtitle2">Scheduled jobs</Typography><Chip size="small" label={jobs.length} /></Box>
-		{loading ? <Box sx={{ py: 6, textAlign: "center" }}><CircularProgress size={26} /></Box> : jobs.length === 0 ? <Box sx={{ py: 6, textAlign: "center" }}><Typography variant="body2" color="text.secondary">No cron jobs yet.</Typography></Box> : <TableContainer><Table size="small"><TableHead><TableRow><TableCell>Job</TableCell><TableCell>Schedule</TableCell><TableCell>Next run</TableCell><TableCell>Last result</TableCell><TableCell align="right">Actions</TableCell></TableRow></TableHead><TableBody>{jobs.map((job) => { const busy = actionId === job.job_id; return <TableRow key={job.job_id} hover><TableCell><Typography variant="body2" fontWeight={600}>{job.name || job.job_id}</Typography><Typography variant="caption" color="text.secondary" className="mono">{job.job_id} · {job.method} · {job.url}</Typography>{job.mapping ? <Tooltip title={`External: ${job.mapping.external_url} → Internal: ${job.mapping.internal_url}${job.mapping.is_active === false ? " (Mapping is inactive in Endpoints)" : ""}`}><Chip size="small" icon={<AccountTree fontSize="small" />} color={job.mapping.is_active === false ? "warning" : "default"} label={`${job.mapping.endpoint_code || `Mapping #${job.mapping.endpoint_id}`} · ${job.mapping.is_active === false ? "Inactive" : `${job.mapping.parameter_count} params`}`} sx={{ mt: 0.5, height: 20, fontSize: "0.62rem" }} /></Tooltip> : null}</TableCell><TableCell><Typography variant="body2" className="mono">{scheduleLabel(job)}</Typography></TableCell><TableCell><Typography variant="body2">{formatDate(job.next_run_time)}</Typography></TableCell><TableCell>{job.last_run_at ? <Chip size="small" color={job.last_success ? "success" : "error"} label={job.last_success ? "Success" : "Failed"} /> : <Typography variant="body2" color="text.disabled">No runs yet</Typography>}<Typography variant="caption" display="block" color="text.secondary">{formatDate(job.last_run_at)}</Typography></TableCell><TableCell align="right"><Switch size="small" checked={job.enabled} disabled={busy} onChange={() => onAction("toggle", job)} inputProps={{ "aria-label": `Toggle ${job.job_id}` }} /><Tooltip title="Edit job"><span><IconButton size="small" disabled={busy} onClick={() => onAction("edit", job)} aria-label={`Edit ${job.job_id}`}><EditOutlined fontSize="small" /></IconButton></span></Tooltip><Tooltip title={job.mapping?.is_active === false ? "API mapping is inactive in Endpoints" : "Run now"}><span><IconButton size="small" disabled={busy} onClick={() => onAction("run", job)} aria-label={`Run ${job.job_id} now`}>{busy ? <CircularProgress size={17} /> : <PlayArrow fontSize="small" color={job.mapping?.is_active === false ? "disabled" : "inherit"} />}</IconButton></span></Tooltip><Tooltip title="Delete"><span><IconButton size="small" disabled={busy} onClick={() => onAction("delete", job)} aria-label={`Delete ${job.job_id}`}><DeleteOutline fontSize="small" /></IconButton></span></Tooltip></TableCell></TableRow>; })}</TableBody></Table></TableContainer>}
+		{loading ? <Box sx={{ py: 6, textAlign: "center" }}><CircularProgress size={26} /></Box> : jobs.length === 0 ? <Box sx={{ py: 6, textAlign: "center" }}><Typography variant="body2" color="text.secondary">No cron jobs yet.</Typography></Box> : <TableContainer><Table size="small"><TableHead><TableRow><TableCell>Job</TableCell><TableCell>Schedule</TableCell><TableCell>Next run</TableCell><TableCell>Last result</TableCell><TableCell align="right">Actions</TableCell></TableRow></TableHead><TableBody>{jobs.map((job) => { const busy = actionId === job.job_id; return <TableRow key={job.job_id} hover><TableCell><Typography variant="body2" fontWeight={600}>{job.name || job.job_id}</Typography><Typography variant="caption" color="text.secondary" className="mono">{job.job_id} · {job.method} · {job.url}</Typography>{job.mapping ? <Tooltip title={`External: ${job.mapping.external_url} → Internal: ${job.mapping.internal_url}${job.mapping.is_active === false ? " (Mapping is inactive in Endpoints)" : ""}`}><Chip size="small" icon={<AccountTree fontSize="small" />} color={job.mapping.is_active === false ? "warning" : "default"} label={`${job.mapping.endpoint_code || `Mapping #${job.mapping.endpoint_id}`} · ${job.mapping.is_active === false ? "Inactive" : `${job.mapping.parameter_count} params`}`} sx={{ mt: 0.5, height: 20, fontSize: "0.62rem" }} /></Tooltip> : null}</TableCell><TableCell><Typography variant="body2" fontWeight={500}>{scheduleLabel(job)}</Typography>{job.cron ? <Typography variant="caption" color="text.secondary" className="mono">{job.cron}</Typography> : null}</TableCell><TableCell><Typography variant="body2">{formatDate(job.next_run_time)}</Typography></TableCell><TableCell>{job.last_run_at ? <Chip size="small" color={job.last_success ? "success" : "error"} label={job.last_success ? "Success" : "Failed"} /> : <Typography variant="body2" color="text.disabled">No runs yet</Typography>}<Typography variant="caption" display="block" color="text.secondary">{formatDate(job.last_run_at)}</Typography></TableCell><TableCell align="right"><Switch size="small" checked={job.enabled} disabled={busy} onChange={() => onAction("toggle", job)} inputProps={{ "aria-label": `Toggle ${job.job_id}` }} /><Tooltip title="Edit job"><span><IconButton size="small" disabled={busy} onClick={() => onAction("edit", job)} aria-label={`Edit ${job.job_id}`}><EditOutlined fontSize="small" /></IconButton></span></Tooltip><Tooltip title={job.mapping?.is_active === false ? "API mapping is inactive in Endpoints" : "Run now"}><span><IconButton size="small" disabled={busy} onClick={() => onAction("run", job)} aria-label={`Run ${job.job_id} now`}>{busy ? <CircularProgress size={17} /> : <PlayArrow fontSize="small" color={job.mapping?.is_active === false ? "disabled" : "inherit"} />}</IconButton></span></Tooltip><Tooltip title="Delete"><span><IconButton size="small" disabled={busy} onClick={() => onAction("delete", job)} aria-label={`Delete ${job.job_id}`}><DeleteOutline fontSize="small" /></IconButton></span></Tooltip></TableCell></TableRow>; })}</TableBody></Table></TableContainer>}
 	</Paper>;
 }
 

@@ -7,6 +7,7 @@ from typing import Annotated
 from urllib.parse import urlsplit, urlunsplit
 from uuid import uuid4
 
+from apscheduler.triggers.cron import CronTrigger
 from pydantic import (
     AfterValidator,
     BaseModel,
@@ -120,6 +121,19 @@ ScheduledJobHeaders = Annotated[
 ScheduledJobBody = Annotated[str | None, AfterValidator(_validate_body)]
 
 
+def _validate_cron(value: object) -> str | None:
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    try:
+        CronTrigger.from_crontab(text, timezone=settings.SCHEDULER_TIMEZONE)
+    except ValueError as exc:
+        raise ValueError(f"Invalid cron expression: {exc}") from exc
+    return text
+
+
 class ScheduledJobCreate(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -148,9 +162,7 @@ class ScheduledJobCreate(BaseModel):
     @field_validator("cron", mode="before")
     @classmethod
     def normalize_cron(cls, value: object) -> str | None:
-        if value is None:
-            return None
-        return str(value).strip() or None
+        return _validate_cron(value)
 
     @model_validator(mode="after")
     def validate_schedule(self) -> "ScheduledJobCreate":
@@ -194,9 +206,7 @@ class ScheduledJobUpdate(BaseModel):
     @field_validator("cron", mode="before")
     @classmethod
     def normalize_cron(cls, value: object) -> str | None:
-        if value is None:
-            return None
-        return str(value).strip() or None
+        return _validate_cron(value)
 
     @model_validator(mode="after")
     def validate_update(self) -> "ScheduledJobUpdate":
