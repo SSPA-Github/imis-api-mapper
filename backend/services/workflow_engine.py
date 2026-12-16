@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import time
@@ -7,6 +8,7 @@ from typing import Any
 import httpx
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from backend.core.config import settings
 from backend.models.workflow import Workflow, WorkflowRun, WorkflowStep
 from backend.services.code_executor import execute_code_node
 from backend.services.curl_parser import parse_curl_command
@@ -57,7 +59,9 @@ async def execute_step(
             headers = resolved_config.get("headers") or {}
             body = resolved_config.get("body")
 
-        timeout_val = float(resolved_config.get("timeout", 30.0))
+        timeout_val = float(resolved_config.get("timeout", settings.API_TIMEOUT_SECONDS))
+        max_retries = max(0, int(resolved_config.get("retries", 1)))
+        retry_delay = max(0.0, float(resolved_config.get("retry_delay_seconds", 1.0)))
 
         if not url:
             raise ValueError(f"HTTP request node '{step.step_key}' missing URL")
@@ -87,23 +91,44 @@ async def execute_step(
         curl_cmd_generated = generate_curl_command(method, url, clean_headers, body)
 
         req_start = time.perf_counter()
-        http_error = None
+        http_error: str | None = None
         resp_data = None
         status_code = None
         resp_headers = {}
 
-        try:
-            response = await http_client.request(**req_kwargs)
-            http_duration_ms = int((time.perf_counter() - req_start) * 1000)
-            status_code = response.status_code
-            resp_headers = dict(response.headers)
+        for attempt in range(max_retries + 1):
+            http_error = None
             try:
-                resp_data = response.json()
-            except Exception:
-                resp_data = response.text
-        except Exception as exc:
-            http_duration_ms = int((time.perf_counter() - req_start) * 1000)
-            http_error = str(exc)
+                response = await http_client.request(**req_kwargs)
+                http_duration_ms = int((time.perf_counter() - req_start) * 1000)
+                status_code = response.status_code
+                resp_headers = dict(response.headers)
+                try:
+                    resp_data = response.json()
+                except Exception:
+                    resp_data = response.text
+                break
+            except (httpx.TimeoutException, httpx.TransportError) as exc:
+                http_duration_ms = int((time.perf_counter() - req_start) * 1000)
+                exc_msg = str(exc).strip()
+                http_error = f"{type(exc).__name__}: {exc_msg}" if exc_msg else type(exc).__name__
+                if attempt < max_retries:
+                    logger.warning(
+                        "HTTP request %s %s attempt %d/%d failed (%s); retrying in %.1fs",
+                        method,
+                        url,
+                        attempt + 1,
+                        max_retries + 1,
+                        http_error,
+                        retry_delay,
+                    )
+                    if retry_delay > 0:
+                        await asyncio.sleep(retry_delay)
+            except Exception as exc:
+                http_duration_ms = int((time.perf_counter() - req_start) * 1000)
+                exc_msg = str(exc).strip()
+                http_error = f"{type(exc).__name__}: {exc_msg}" if exc_msg else type(exc).__name__
+                break
 
         http_log = {
             "request": {
@@ -122,7 +147,7 @@ async def execute_step(
             "error": http_error,
         }
 
-        if http_error:
+        if http_error is not None:
             exc = RuntimeError(f"HTTP request to {method} {url} failed: {http_error}")
             exc.http_log = http_log
             raise exc

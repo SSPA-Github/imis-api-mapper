@@ -269,4 +269,120 @@ async def test_step_update_and_get_complete_data(async_db: AsyncSession):
     assert step_after_seed.config["body"]["custom_field"] == "custom_value"
 
 
+@pytest.mark.asyncio
+async def test_http_step_empty_timeout_exception_fails_workflow(async_db: AsyncSession):
+    """Empty-message httpx.ReadTimeout must fail the step instead of marking it SUCCESS."""
+    await seed_default_workflows(async_db)
+
+    from sqlalchemy import select
+    from sqlalchemy.orm import selectinload
+
+    stmt = select(Workflow).options(selectinload(Workflow.steps)).where(Workflow.slug == "w")
+    wf = (await async_db.execute(stmt)).scalar_one()
+    for step in wf.steps:
+        if step.step_key == "step_3":
+            step.config = {**(step.config or {}), "retries": 0}
+
+    mock_http_client = MagicMock(spec=httpx.AsyncClient)
+    mock_http_client.request = AsyncMock(side_effect=httpx.ReadTimeout(""))
+
+    result = await run_workflow(
+        workflow=wf,
+        trigger_payload={"default_payload": {"source_ticket_id": "T-1"}},
+        db=async_db,
+        http_client=mock_http_client,
+    )
+
+    assert result["status"] == "FAILED"
+    assert "ReadTimeout" in (result["error"] or "")
+    assert len(result["step_results"]) == 2
+    assert result["step_results"][1]["step_key"] == "step_3"
+    assert result["step_results"][1]["status"] == "FAILED"
+    assert "ReadTimeout" in (result["step_results"][1]["error"] or "")
+
+
+@pytest.mark.asyncio
+async def test_http_step_transient_timeout_retries_and_succeeds(async_db: AsyncSession):
+    """A transient ReadTimeout on attempt 1 should retry and succeed on attempt 2."""
+    await seed_default_workflows(async_db)
+
+    from sqlalchemy import select
+    from sqlalchemy.orm import selectinload
+
+    stmt = select(Workflow).options(selectinload(Workflow.steps)).where(Workflow.slug == "w")
+    wf = (await async_db.execute(stmt)).scalar_one()
+    for step in wf.steps:
+        if step.step_key == "step_3":
+            step.config = {**(step.config or {}), "retries": 1, "retry_delay_seconds": 0}
+
+    attempts = 0
+
+    async def mock_request(**kwargs):
+        nonlocal attempts
+        url = kwargs.get("url", "")
+        if "auth/login" in url:
+            attempts += 1
+            if attempts == 1:
+                raise httpx.ReadTimeout("")
+            resp = MagicMock(spec=httpx.Response)
+            resp.status_code = 200
+            resp.headers = {"Content-Type": "application/json"}
+            resp.json.return_value = {
+                "status": "success",
+                "data": {"access_token": "retry-token-123"},
+            }
+            return resp
+        resp = MagicMock(spec=httpx.Response)
+        resp.status_code = 201
+        resp.headers = {"Content-Type": "application/json"}
+        resp.json.return_value = {"status": "success", "data": {"complaint_id": "c-1"}}
+        return resp
+
+    mock_http_client = MagicMock(spec=httpx.AsyncClient)
+    mock_http_client.request = AsyncMock(side_effect=mock_request)
+
+    result = await run_workflow(
+        workflow=wf,
+        trigger_payload={"default_payload": {"source_ticket_id": "T-2"}},
+        db=async_db,
+        http_client=mock_http_client,
+    )
+
+    assert result["status"] == "SUCCESS"
+    assert attempts == 2
+
+
+@pytest.mark.asyncio
+async def test_http_step_default_timeout_uses_api_timeout_seconds(async_db: AsyncSession):
+    """When step config omits timeout, execute_step defaults to settings.API_TIMEOUT_SECONDS."""
+    from backend.core.config import settings
+    from backend.services.workflow_engine import execute_step
+
+    step = WorkflowStep(
+        workflow_id="wf-1",
+        step_key="step_custom",
+        step_type="http_request",
+        step_order=1,
+        config={"method": "GET", "url": "https://example.com/ping", "retries": 0},
+    )
+
+    captured_timeout = None
+
+    async def mock_request(**kwargs):
+        nonlocal captured_timeout
+        captured_timeout = kwargs.get("timeout")
+        resp = MagicMock(spec=httpx.Response)
+        resp.status_code = 200
+        resp.headers = {}
+        resp.json.return_value = {"ok": True}
+        return resp
+
+    mock_http_client = MagicMock(spec=httpx.AsyncClient)
+    mock_http_client.request = AsyncMock(side_effect=mock_request)
+
+    await execute_step(step, {"trigger": {}, "nodes": {}, "env": {}}, mock_http_client)
+    assert captured_timeout == float(settings.API_TIMEOUT_SECONDS)
+
+
+
 

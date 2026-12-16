@@ -89,6 +89,8 @@ WORKING_STEPS_CONFIG: list[dict[str, Any]] = [
         "config": {
             "method": "POST",
             "url": "{{env.MIS_BASE_URL}}/api/v1/imis/auth/login",
+            "timeout": 60,
+            "retries": 1,
             "headers": {
                 "Content-Type": "application/json",
                 "Accept": "application/json",
@@ -153,6 +155,8 @@ UPDATE_STEPS_CONFIG: list[dict[str, Any]] = [
         "config": {
             "method": "POST",
             "url": "{{env.MIS_BASE_URL}}/api/v1/imis/auth/login",
+            "timeout": 60,
+            "retries": 1,
             "headers": {
                 "Content-Type": "application/json",
                 "Accept": "application/json",
