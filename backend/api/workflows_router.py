@@ -471,6 +471,43 @@ async def execute_workflow(
     return {"success": True, "data": result}
 
 
+@router.post("/{wf_id}/runs/{run_id}/rerun", response_model=dict[str, Any])
+async def rerun_workflow_run(
+    wf_id: str,
+    run_id: str,
+    db: AsyncSession = Depends(get_db),
+    http_client: httpx.AsyncClient = Depends(get_http_client),
+    user: CentralUser = Depends(get_current_active_user),
+):
+    stmt_run = select(WorkflowRun).where(
+        WorkflowRun.id == run_id,
+        WorkflowRun.workflow_id == wf_id,
+    )
+    existing_run = (await db.execute(stmt_run)).scalar_one_or_none()
+    if not existing_run:
+        raise HTTPException(
+            status_code=404,
+            detail={"code": "RUN_NOT_FOUND", "message": f"Workflow run '{run_id}' not found"},
+        )
+
+    stmt_wf = (
+        select(Workflow)
+        .options(selectinload(Workflow.steps))
+        .where(Workflow.id == wf_id)
+    )
+    wf = (await db.execute(stmt_wf)).scalar_one_or_none()
+    if not wf:
+        raise HTTPException(status_code=404, detail="Workflow not found")
+
+    result = await run_workflow(
+        workflow=wf,
+        trigger_payload=existing_run.trigger_payload or {},
+        db=db,
+        http_client=http_client,
+    )
+    return {"success": True, "data": result}
+
+
 @router.post("/{wf_id}/steps/{step_id}/test", response_model=dict[str, Any])
 async def test_workflow_step(
     wf_id: str,

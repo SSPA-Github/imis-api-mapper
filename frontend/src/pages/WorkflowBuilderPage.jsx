@@ -97,6 +97,7 @@ export default function WorkflowBuilderPage() {
 	const [addStepOpen, setAddStepOpen] = useState(false);
 	const [newStepType, setNewStepType] = useState("start_webhook");
 	const [newStepKey, setNewStepKey] = useState("");
+	const [rerunningRunId, setRerunningRunId] = useState(null);
 
 	const { data: workflow, isLoading, isFetching, refetch } = useQuery({
 		queryKey: ["workflow", id],
@@ -227,6 +228,28 @@ export default function WorkflowBuilderPage() {
 		},
 		onError: (err) => {
 			showError(err.response?.data?.detail?.message || err.message || "Run failed");
+		},
+	});
+
+	const rerunWorkflowMutation = useMutation({
+		mutationFn: (runId) => {
+			setRerunningRunId(runId);
+			return workflowService.rerunWorkflowRun(id, runId);
+		},
+		onSuccess: (data) => {
+			queryClient.invalidateQueries({ queryKey: ["workflow", id] });
+			queryClient.invalidateQueries({ queryKey: ["workflow-runs", id] });
+			if (data?.status === "SUCCESS") {
+				showSuccess(`Workflow rerun completed successfully in ${data.total_time_ms}ms`);
+			} else {
+				showError(data?.error || "Workflow rerun failed");
+			}
+		},
+		onError: (err) => {
+			showError(err.response?.data?.detail?.message || err.message || "Rerun failed");
+		},
+		onSettled: () => {
+			setRerunningRunId(null);
 		},
 	});
 
@@ -1142,12 +1165,31 @@ export default function WorkflowBuilderPage() {
 											</Typography>
 										</Stack>
 
-										<Chip
-											label={`${r.total_time_ms || 0} ms total`}
-											size="small"
-											variant="outlined"
-											sx={{ fontWeight: 600 }}
-										/>
+										<Stack direction="row" spacing={1} alignItems="center">
+											<Chip
+												label={`${r.total_time_ms || 0} ms total`}
+												size="small"
+												variant="outlined"
+												sx={{ fontWeight: 600 }}
+											/>
+											<Button
+												size="small"
+												variant={r.status === "FAILED" ? "contained" : "outlined"}
+												color={r.status === "FAILED" ? "primary" : "inherit"}
+												startIcon={
+													rerunningRunId === r.id ? (
+														<CircularProgress size={14} color="inherit" />
+													) : (
+														<Refresh fontSize="small" />
+													)
+												}
+												disabled={rerunWorkflowMutation.isPending}
+												onClick={() => rerunWorkflowMutation.mutate(r.id)}
+												sx={{ textTransform: "none", fontWeight: 600 }}
+											>
+												{rerunningRunId === r.id ? "Rerunning..." : "Rerun"}
+											</Button>
+										</Stack>
 									</Stack>
 
 									{r.error_message && (

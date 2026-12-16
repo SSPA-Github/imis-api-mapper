@@ -384,5 +384,77 @@ async def test_http_step_default_timeout_uses_api_timeout_seconds(async_db: Asyn
     assert captured_timeout == float(settings.API_TIMEOUT_SECONDS)
 
 
+@pytest.mark.asyncio
+async def test_rerun_workflow_run_replays_original_payload(async_db: AsyncSession):
+    """rerun_workflow_run should replay the stored trigger_payload of an earlier failed run."""
+    from fastapi import HTTPException
+    from sqlalchemy import select
+    from sqlalchemy.orm import selectinload
+    from backend.api.workflows_router import rerun_workflow_run
+
+    await seed_default_workflows(async_db)
+
+    stmt = select(Workflow).options(selectinload(Workflow.steps)).where(Workflow.slug == "w")
+    wf = (await async_db.execute(stmt)).scalar_one()
+
+    fail_complaint = True
+    seen_tickets = []
+
+    async def mock_request(**kwargs):
+        url = kwargs.get("url", "")
+        if "auth/login" in url:
+            resp = MagicMock(spec=httpx.Response)
+            resp.status_code = 200
+            resp.headers = {"Content-Type": "application/json"}
+            resp.json.return_value = {"status": "success", "data": {"access_token": "tok-1"}}
+            return resp
+        seen_tickets.append((kwargs.get("json") or {}).get("source_ticket_id"))
+        resp = MagicMock(spec=httpx.Response)
+        if fail_complaint:
+            resp.status_code = 404
+            resp.headers = {"Content-Type": "application/json"}
+            resp.json.return_value = {"status": "error", "code": "NOT_FOUND"}
+        else:
+            resp.status_code = 201
+            resp.headers = {"Content-Type": "application/json"}
+            resp.json.return_value = {"status": "success", "data": {"complaint_id": "c-99"}}
+        return resp
+
+    mock_http_client = MagicMock(spec=httpx.AsyncClient)
+    mock_http_client.request = AsyncMock(side_effect=mock_request)
+
+    initial = await run_workflow(
+        workflow=wf,
+        trigger_payload={"default_payload": {"source_ticket_id": "IMIS-GRM-HF-2026-015260"}},
+        db=async_db,
+        http_client=mock_http_client,
+    )
+    assert initial["status"] == "FAILED"
+
+    fail_complaint = False
+    rerun_res = await rerun_workflow_run(
+        wf_id=wf.id,
+        run_id=initial["run_id"],
+        db=async_db,
+        http_client=mock_http_client,
+        user=MagicMock(),
+    )
+    assert rerun_res["success"] is True
+    assert rerun_res["data"]["status"] == "SUCCESS"
+    assert rerun_res["data"]["run_id"] != initial["run_id"]
+    assert seen_tickets == ["IMIS-GRM-HF-2026-015260", "IMIS-GRM-HF-2026-015260"]
+
+    with pytest.raises(HTTPException) as exc_info:
+        await rerun_workflow_run(
+            wf_id=wf.id,
+            run_id="non-existent-run",
+            db=async_db,
+            http_client=mock_http_client,
+            user=MagicMock(),
+        )
+    assert exc_info.value.status_code == 404
+
+
+
 
 

@@ -57,6 +57,11 @@ export const runWorkflow = async (workflowId, triggerPayload = {}) => {
 	return response.data?.data;
 };
 
+export const rerunWorkflowRun = async (workflowId, runId) => {
+	const response = await api.post(`/workflows/${workflowId}/runs/${runId}/rerun`);
+	return response.data?.data;
+};
+
 export const testStep = async (workflowId, stepId, context = {}, config = null, stepType = null) => {
 	const response = await api.post(`/workflows/${workflowId}/steps/${stepId}/test`, {
 		context,
@@ -92,6 +97,7 @@ export default {
 	deleteStep,
 	reorderSteps,
 	runWorkflow,
+	rerunWorkflowRun,
 	testStep,
 	getWorkflowRuns,
 	parseCurl,
